@@ -17,6 +17,15 @@ on:
     tags: ["v*"]
 permissions:
   contents: write
+# INSTALL-TRUST T-F3 (a): two PUBLISHING runs never overlap. They share one group and a second run queues behind the
+# first (cancel-in-progress false: a half-done publish is never cancelled); once the first has promoted v<ver>, the
+# queued run's prepare-release refuses the published tag. The publishing condition below is prepare-release's `if:`.
+# A run that is not publishing never writes to a release (Decide publish gives it `--publish never`, or fails its
+# interlock before any leg; the draft, the upload and the promote are all behind the same condition), so it gets a
+# per-run group and is never queued behind a publish.
+concurrency:
+  group: ${{ (github.event_name == 'push' || inputs.publish) && (inputs.src_ref || 'main') == 'main' && 'enterjobs-publish' || format('enterjobs-run-{0}', github.run_id) }}
+  cancel-in-progress: false
 # V0177 §16 round-9 source-ref discipline: every `run:` script reads these from env, never inline `${{ inputs.* }}`
 # (script-injection guard). Tag pushes have no inputs, so SRC_REF falls back to main.
 env:
@@ -27,8 +36,70 @@ defaults:
   run:
     shell: bash
 jobs:
+  # INSTALL-TRUST 3.10 draft-then-promote. ONE draft release v<ver> is created (or reused) here BEFORE any leg
+  # publishes. Every publishing leg uploads into that draft (EP_DRAFT=true) and verify-release promotes it only after
+  # every leg and the macOS trust gate succeeded. The job condition is verify-release's, minus always().
+  prepare-release:
+    name: prepare-release (single draft)
+    if: ${{ (github.event_name == 'push' || inputs.publish) && (inputs.src_ref || 'main') == 'main' }}
+    runs-on: ubuntu-latest
+    outputs:
+      ver: ${{ steps.draft.outputs.ver }}
+    steps:
+      - name: Publish interlock (same shell as Decide publish)
+        run: |
+          if [ "$SRC_REF" != "main" ] && { [ "$EJ_EVENT_NAME" = "push" ] || [ "$EJ_PUBLISH_INPUT" = "true" ]; }; then
+            echo "::error::publish interlock: SRC_REF=$SRC_REF is not main; refusing to publish a non-main tree (event=$EJ_EVENT_NAME publish=$EJ_PUBLISH_INPUT)"
+            exit 1
+          fi
+      - name: Read the release version (sparse checkout of package.json)
+        id: ver
+        env:
+          SRC_PAT: ${{ secrets.SRC_PAT }}
+        run: |
+          set -euo pipefail
+          git -c core.protectNTFS=false clone --no-checkout --depth 1 --filter=blob:none \
+            --branch "$SRC_REF" \
+            "https://x-access-token:${SRC_PAT}@github.com/jonathanmejia4/SAF_FileSystem.git" src
+          cd src
+          git sparse-checkout set --no-cone '/enterjobs-desktop/package.json'
+          git -c core.protectNTFS=false checkout "$SRC_REF"
+          VER=$(jq -r .version enterjobs-desktop/package.json)
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::enterjobs-desktop/package.json has no plain x.y.z version (got: $VER)"
+            exit 1
+          fi
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+      - name: Create or reuse the single draft release
+        id: draft
+        env:
+          GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ steps.ver.outputs.ver }}
+        run: |
+          set -euo pipefail
+          tag="v$VER"
+          rows=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | \"\(.id) \(.draft)\"")
+          nondraft=$(printf '%s\n' "$rows" | grep -c ' false$' || true)
+          drafts=$(printf '%s\n' "$rows" | grep -c ' true$' || true)
+          # electron-publish only WARNS when EP_DRAFT meets a published release, so the refusal lives here.
+          if [ "$nondraft" != "0" ]; then
+            echo "::error::a published (non-draft) release $tag already exists; bump the version instead of re-publishing it"
+            exit 1
+          fi
+          if [ "$drafts" -gt 1 ]; then
+            echo "::error::$drafts draft releases exist for $tag; delete the extras so exactly one remains"
+            exit 1
+          fi
+          if [ "$drafts" = "0" ]; then
+            gh release create "$tag" --draft --title "$tag" --notes "EnterJobs $tag"
+          fi
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
   build:
     name: build (${{ matrix.os }})
+    needs: prepare-release
+    if: ${{ !failure() && !cancelled() }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -217,6 +288,56 @@ jobs:
           fi
           echo "flag=$flag" >> "$GITHUB_OUTPUT"
           echo "EJ_PUBLISH=$flag SRC_REF=$SRC_REF"
+      - name: Require signing secrets on publishing runs [Windows]
+        if: matrix.os == 'windows-latest'
+        env:
+          EJ_PUBLISH_FLAG: "${{ steps.m.outputs.flag }}"
+          AZURE_TENANT_ID: "${{ secrets.AZURE_TENANT_ID }}"
+          AZURE_CLIENT_ID: "${{ secrets.AZURE_CLIENT_ID }}"
+          AZURE_CLIENT_SECRET: "${{ secrets.AZURE_CLIENT_SECRET }}"
+          AZURE_CERT_PROFILE: "${{ vars.AZURE_CERT_PROFILE }}"
+        run: |
+          missing=""
+          for n in AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_CLIENT_SECRET AZURE_CERT_PROFILE; do
+            [ -n "${!n:-}" ] || missing="$missing $n"
+          done
+          if [ -n "$missing" ]; then
+            if [ "$EJ_PUBLISH_FLAG" = "--publish always" ]; then
+              echo "::error::publishing run is missing required Windows signing inputs:$missing (names only); refusing to publish an UNSIGNED installer"
+              exit 1
+            fi
+            echo "::warning::Windows signing inputs not set:$missing (non-publishing run builds UNSIGNED)"
+          else
+            echo "EJ_HAVE_AZURE=1" >> "$GITHUB_ENV"
+          fi
+      - name: Require signing secrets on publishing runs [macOS]
+        if: matrix.os == 'macos-15'
+        env:
+          EJ_PUBLISH_FLAG: "${{ steps.m.outputs.flag }}"
+          CSC_LINK: "${{ secrets.CSC_LINK }}"
+          CSC_KEY_PASSWORD: "${{ secrets.CSC_KEY_PASSWORD }}"
+          APPLE_API_KEY_B64: "${{ secrets.APPLE_API_KEY_B64 }}"
+          APPLE_API_KEY_ID: "${{ secrets.APPLE_API_KEY_ID }}"
+          APPLE_API_ISSUER: "${{ secrets.APPLE_API_ISSUER }}"
+          APPLE_TEAM_ID: "${{ secrets.APPLE_TEAM_ID }}"
+        run: |
+          missing=""
+          for n in CSC_LINK CSC_KEY_PASSWORD APPLE_API_KEY_B64 APPLE_API_KEY_ID APPLE_API_ISSUER APPLE_TEAM_ID; do
+            [ -n "${!n:-}" ] || missing="$missing $n"
+          done
+          if [ -n "$missing" ] && [ "$EJ_PUBLISH_FLAG" = "--publish always" ]; then
+            echo "::error::publishing run is missing required macOS signing secrets:$missing (names only); refusing to publish an UNSIGNED or un-notarized installer"
+            exit 1
+          fi
+          [ -z "$missing" ] || echo "::warning::macOS signing secrets not set:$missing (non-publishing run)"
+          # EJ_HAVE_APPLE gates the notarize/staple/re-hash step and the trust gate on publishing AND non-publishing runs.
+          have=1
+          for n in APPLE_API_KEY_B64 APPLE_API_KEY_ID APPLE_API_ISSUER CSC_LINK; do
+            [ -n "${!n:-}" ] || have=0
+          done
+          if [ "$have" = "1" ]; then
+            echo "EJ_HAVE_APPLE=1" >> "$GITHUB_ENV"
+          fi
       # Windows signing via Azure Trusted/Artifact Signing. Signs automatically once the three
       # AZURE_* service-principal secrets AND the AZURE_CERT_PROFILE var are set on this repo;
       # until then it falls back to an UNSIGNED build so releases keep shipping. Account+endpoint
@@ -274,6 +395,8 @@ jobs:
           AZURE_CLIENT_ID: "${{ secrets.AZURE_CLIENT_ID }}"
           AZURE_CLIENT_SECRET: "${{ secrets.AZURE_CLIENT_SECRET }}"
           AZURE_CERT_PROFILE: "${{ vars.AZURE_CERT_PROFILE }}"
+          EP_DRAFT: "true"
+          EJ_PUBLISH_FLAG: "${{ steps.m.outputs.flag }}"
         run: |
           if [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_CERT_PROFILE" ]; then
             echo "::notice::Signing Windows build via Azure Trusted Signing (publisher: Jonathan Mejia, profile: $AZURE_CERT_PROFILE)"
@@ -284,6 +407,10 @@ jobs:
               -c.win.azureSignOptions.TimestampRfc3161="http://timestamp.acs.microsoft.com" \
               -c.win.azureSignOptions.TimestampDigest="SHA256"
           else
+            if [ "$EJ_PUBLISH_FLAG" = "--publish always" ]; then
+              echo "::error::Azure signing secrets not set on a publishing run; refusing to publish an UNSIGNED Windows installer"
+              exit 1
+            fi
             echo "::warning::Azure signing secrets not set — building Windows UNSIGNED"
             npx electron-builder --win ${{ steps.m.outputs.flag }}
           fi
@@ -297,6 +424,20 @@ jobs:
           ASAR="dist/win-unpacked/resources/app.asar"
           test -f "$ASAR" || { echo "::error::app.asar not found at $ASAR — check electron-builder output"; exit 1; }
           node scripts/ci_asar_gate.js "$ASAR"
+      - name: Bundle immutability hash before the smoke runs [Windows]
+        if: matrix.os == 'windows-latest'
+        working-directory: src/enterjobs-desktop
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path 'dist\win-unpacked').Path
+          $lines = Get-ChildItem -LiteralPath $root -Recurse -Force -File | Sort-Object FullName | ForEach-Object {
+            $rel = $_.FullName.Substring($root.Length).TrimStart('\')
+            if ($_.LinkType) { "L  $rel -> $($_.Target -join ',')" }
+            else { "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $rel" }
+          }
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\bundle" | Out-Null
+          $lines | Set-Content -Encoding utf8 "$env:RUNNER_TEMP\bundle\win.before"
+          Write-Host "::notice::bundle manifest recorded: $(@($lines).Count) files"
       - name: Boot smoke [Windows]
         if: matrix.os == 'windows-latest'
         working-directory: src/enterjobs-desktop
@@ -324,10 +465,85 @@ jobs:
             Write-Error "Boot smoke FAILED [Windows]: EJ_BOOT_SMOKE_OK not in stdout (exit $($proc.ExitCode))"
             exit 1
           }
+      - name: Runtime smoke (auth status, import pymupdf) [Windows]
+        if: matrix.os == 'windows-latest'
+        working-directory: src/enterjobs-desktop
+        shell: pwsh
+        run: |
+          $rt = "dist\win-unpacked\resources\runtime\enterjobs-runtime.exe"
+          if (-not (Test-Path $rt)) { Write-Error "runtime not found: $rt"; exit 1 }
+          & $rt auth status
+          if ($LASTEXITCODE -ne 0) { Write-Error "enterjobs-runtime auth status exit $LASTEXITCODE"; exit 1 }
+          & $rt py -c "import pymupdf; print('pymupdf', pymupdf.__doc__ is not None)"
+          if ($LASTEXITCODE -ne 0) { Write-Error "import pymupdf exit $LASTEXITCODE"; exit 1 }
+      - name: Bundle immutability compare after the smoke runs [Windows]
+        if: matrix.os == 'windows-latest'
+        working-directory: src/enterjobs-desktop
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path 'dist\win-unpacked').Path
+          $after = Get-ChildItem -LiteralPath $root -Recurse -Force -File | Sort-Object FullName | ForEach-Object {
+            $rel = $_.FullName.Substring($root.Length).TrimStart('\')
+            if ($_.LinkType) { "L  $rel -> $($_.Target -join ',')" }
+            else { "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $rel" }
+          }
+          $before = Get-Content "$env:RUNNER_TEMP\bundle\win.before"
+          $d = Compare-Object @($before) @($after)
+          if ($d) {
+            $d | Format-Table -AutoSize | Out-String -Width 4096 | Write-Host
+            Write-Host "::error::the signed bundle changed while the smoke tests ran (a run must leave it byte-identical)"
+            exit 1
+          }
+          Write-Host "::notice::bundle immutability OK [Windows]"
+      # INSTALL-TRUST 3.9: runs whenever the Azure secrets are present. Table first (every scanned exe), then the verdict.
+      - name: Trust gate [Windows]
+        if: ${{ env.EJ_HAVE_AZURE == '1' }}
+        working-directory: src/enterjobs-desktop
+        shell: pwsh
+        run: |
+          $oid = '1.3.6.1.4.1.311.97.780450420.44033939.854109058.103595034'
+          # EXPLICIT allow-list of unsigned exceptions (exact relative path), initially EMPTY. Only the coordinator adds
+          # an entry, with a reason, by ruling (INSTALL-TRUST 9 R-WIN-EXE-SCAN).
+          $allow = @()
+          $root = (Get-Location).Path
+          $files = @()
+          $files += Get-ChildItem -Path 'dist' -Filter '*.exe' -File -ErrorAction SilentlyContinue
+          $files += Get-ChildItem -Path 'dist\win-unpacked' -Recurse -Filter '*.exe' -File -ErrorAction SilentlyContinue
+          $files = @($files | Sort-Object FullName -Unique)
+          if ($files.Count -eq 0) { Write-Host "::error::trust gate [Windows]: no exe found under dist"; exit 1 }
+          $rows = foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            $cert = $sig.SignerCertificate
+            $subject = if ($cert) { $cert.Subject } else { '' }
+            $ids = @()
+            if ($cert) {
+              foreach ($e in $cert.EnhancedKeyUsageList) {
+                $v = $e.ObjectId
+                if ($v -is [System.Security.Cryptography.Oid]) { $v = $v.Value }
+                $ids += [string]$v
+              }
+            }
+            $rel = $f.FullName.Substring($root.Length).TrimStart('\')
+            $hasOid = $ids -contains $oid
+            $hasTs = $null -ne $sig.TimeStamperCertificate
+            $subjOk = $subject -match '(^|, )CN=Jonathan Mejia(,|$)'
+            [pscustomobject]@{
+              Path = $rel; Status = [string]$sig.Status; Subject = $subject; Oid = $hasOid; TimeStamper = $hasTs
+              Ok = (($sig.Status -eq 'Valid') -and $subjOk -and $hasOid -and $hasTs) -or ($allow -contains $rel)
+            }
+          }
+          # N3b: the full table BEFORE the verdict, so one run names every exe that is unsigned or signed by someone else
+          $rows | Format-Table -AutoSize -Property Path, Status, Subject, Oid, TimeStamper, Ok | Out-String -Width 4096 | Write-Host
+          $bad = @($rows | Where-Object { -not $_.Ok })
+          if ($bad.Count -gt 0) {
+            Write-Host "::error::Trust gate [Windows] FAILED: $($bad.Count) of $($rows.Count) exe(s) are not Valid + CN=Jonathan Mejia + identity OID + RFC3161 timestamp; the release stays blocked"
+            exit 1
+          }
+          Write-Host "::notice::Trust gate [Windows] PASS ($($rows.Count) exe(s))"
       - name: Build Linux (AppImage + deb)
         if: matrix.os == 'ubuntu-latest'
         working-directory: src/enterjobs-desktop
-        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}", EP_DRAFT: "true" }
         run: npx electron-builder --linux ${{ steps.m.outputs.flag }}
       # ── GATE: Linux ── (v0.1.51 MODULE_NOT_FOUND incident: lib/** not in build.files)
       # Required gate — no continue-on-error. Runs AFTER packaging, BEFORE artifact upload.
@@ -382,13 +598,11 @@ jobs:
           APPLE_ID: "${{ secrets.APPLE_ID }}"
           APPLE_APP_SPECIFIC_PASSWORD: "${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}"
           APPLE_TEAM_ID: "${{ secrets.APPLE_TEAM_ID }}"
+          EP_DRAFT: "true"
+          EJ_PUBLISH_FLAG: "${{ steps.m.outputs.flag }}"
         run: |
           if [ -n "$CSC_LINK" ]; then
-            # Notarization ENABLED — Apple first-submission warm-up cleared (notarytool history: Accepted 2026-06-23).
-            # ID's FIRST notarization (stuck "In Progress" for hours — a one-time account warm-up).
-            # Signing still happens (no Gatekeeper "unidentified developer"; users get a one-time
-            # right-click→Open). Re-enable by removing `-c.mac.notarize=false` once a submission
-            # clears (xcrun notarytool history → Accepted). The APPLE_* env is kept ready for then.
+            # Notarization is mandatory and never disabled. An Apple PLA 403 is fixed by the OWNER re-accepting the agreement (see the DMG notarize step).
             echo "::notice::Signing + notarizing macOS build with Developer ID"
             if [ -n "$APPLE_API_KEY_B64" ]; then
               echo "$APPLE_API_KEY_B64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
@@ -396,9 +610,110 @@ jobs:
             fi
             npx electron-builder --mac ${{ steps.m.outputs.flag }}
           else
+            if [ "$EJ_PUBLISH_FLAG" = "--publish always" ]; then
+              echo "::error::Apple signing secrets not set on a publishing run; refusing to publish an UNSIGNED macOS build"
+              exit 1
+            fi
             echo "::warning::Apple signing secrets not set — building macOS UNSIGNED"
             CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac ${{ steps.m.outputs.flag }}
           fi
+      # INSTALL-TRUST 3.8: the DMGs are signed by electron-builder (build.dmg.sign) but only the .app inside is notarized
+      # by it. Notarize + staple both DMGs here, regenerate their blockmaps, then rewrite ONLY the two dmg entries of
+      # latest-mac.yml. Conditioned ONLY on the Apple secrets (EJ_HAVE_APPLE), never on the publish flag: the PACKAGING
+      # gate runs with publish=false and needs stapled DMGs. Only the upload below also needs --publish always.
+      - name: Notarize + staple DMGs, re-hash latest-mac.yml [macOS]
+        if: ${{ env.EJ_HAVE_APPLE == '1' }}
+        working-directory: src/enterjobs-desktop
+        env:
+          APPLE_API_KEY_ID: "${{ secrets.APPLE_API_KEY_ID }}"
+          APPLE_API_ISSUER: "${{ secrets.APPLE_API_ISSUER }}"
+          GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          GH_REPO: ${{ github.repository }}
+          EJ_PUBLISH_FLAG: "${{ steps.m.outputs.flag }}"
+          EJ_VER: ${{ needs.prepare-release.outputs.ver }}
+        run: |
+          set -euo pipefail
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          if [ ! -s "$KEY" ]; then echo "::error::notarytool API key not materialized at $KEY"; exit 1; fi
+          mkdir -p "$RUNNER_TEMP/notary" "$RUNNER_TEMP/trust-gate"
+          # T-F3 (b): the sha256 of each DMG AFTER notarize + staple, written below and shipped in the trust-gate-mode-macos
+          # artifact; verify-release compares the draft's DMGs with it before the promote.
+          REC="$RUNNER_TEMP/trust-gate/dmg-sha256-macos.txt"
+          : > "$REC"
+          APPBUILDER=$(node -p "require('app-builder-bin').appBuilderPath")
+          for arch in x64 arm64; do
+            dmg="dist/EnterJobs-$arch.dmg"
+            if [ ! -f "$dmg" ]; then echo "::error::$dmg not found"; exit 1; fi
+            tid=$(codesign -dv --verbose=4 "$dmg" 2>&1 | sed -n 's/^TeamIdentifier=//p') || tid=""
+            if [ "$tid" != "6PJQZ57R6J" ]; then echo "::error::$dmg TeamIdentifier is '$tid', expected 6PJQZ57R6J (dmg.sign did not run?)"; exit 1; fi
+            err="$RUNNER_TEMP/notary/$arch.err"
+            rc=0
+            out=$(xcrun notarytool submit "$dmg" --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --wait --timeout 60m --output-format json 2>"$err") || rc=$?
+            flat=$(printf '%s' "$out" | tr -d '\n')
+            sid=$(printf '%s' "$flat" | sed -n 's/.*"id" *: *"\([^"]*\)".*/\1/p')
+            status=$(printf '%s' "$flat" | sed -n 's/.*"status" *: *"\([^"]*\)".*/\1/p')
+            if [ "$rc" != "0" ] || [ "$status" != "Accepted" ]; then
+              echo "::error::notarytool submit $dmg failed (exit $rc, status=${status:-none}, id=${sid:-none})"
+              printf '%s\n' "$out"; cat "$err" || true
+              seen="$out"$'\n'"$(cat "$err" 2>/dev/null || true)"
+              if grep -qiE 'status code: 403|required agreement' <<<"$seen"; then
+                echo "::error::Apple PLA (A required agreement is missing or has expired): the OWNER re-accepts at developer.apple.com -> Account -> Agreements, then a FULL fresh dispatch. Never disable notarization."
+              fi
+              if [ -n "$sid" ]; then xcrun notarytool log "$sid" --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" || true; fi
+              exit 1
+            fi
+            printf '%s\n' "$sid" > "$RUNNER_TEMP/notary/EnterJobs-$arch.dmg.id"
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+            # the stapled bytes differ from what electron-builder hashed: regenerate the blockmap (the same call
+            # electron-builder makes, differentialUpdateInfoBuilder.js:69)
+            rm -f "$dmg.blockmap"
+            "$APPBUILDER" blockmap --input "$dmg" --output "$dmg.blockmap"
+            if [ ! -s "$dmg.blockmap" ]; then echo "::error::$dmg.blockmap was not regenerated"; exit 1; fi
+          done
+          # Rewrite ONLY the two dmg entries of latest-mac.yml. The zip entries and the top-level path/sha512 (x64 zip)
+          # stay byte-identical.
+          feed="dist/latest-mac.yml"
+          if [ ! -f "$feed" ]; then echo "::error::$feed not found"; exit 1; fi
+          tab="$RUNNER_TEMP/notary/dmg-hashes.tsv"
+          : > "$tab"
+          for arch in x64 arm64; do
+            dmg="dist/EnterJobs-$arch.dmg"
+            sha=$(shasum -a 512 "$dmg" | awk '{print $1}' | xxd -r -p | base64 | tr -d '\n')
+            size=$(wc -c < "$dmg" | tr -d ' ')
+            bms=$(wc -c < "$dmg.blockmap" | tr -d ' ')
+            printf '%s\t%s\t%s\t%s\n' "EnterJobs-$arch.dmg" "$sha" "$size" "$bms" >> "$tab"
+            printf '%s  %s\n' "$(shasum -a 256 "$dmg" | awk '{print $1}')" "EnterJobs-$arch.dmg" >> "$REC"
+          done
+          awk -F'\t' '
+            NR == FNR { sha[$1] = $2; size[$1] = $3; bms[$1] = $4; next }
+            /^  - url: / { u = $0; sub(/^  - url: */, "", u); gsub(/[[:space:]]/, "", u); cur = (u in sha) ? u : "" }
+            /^[^ ]/ { cur = "" }
+            cur != "" && /^    sha512: / { print "    sha512: " sha[cur]; next }
+            cur != "" && /^    size: / { print "    size: " size[cur]; next }
+            cur != "" && /^    blockMapSize: / { print "    blockMapSize: " bms[cur]; next }
+            { print }
+          ' "$tab" "$feed" > "$feed.new"
+          mv "$feed.new" "$feed"
+          echo "re-hashed the dmg entries of $feed:"; cat "$tab"
+          if [ "$EJ_PUBLISH_FLAG" = "--publish always" ]; then
+            if [ -z "$EJ_VER" ]; then echo "::error::no release version from prepare-release"; exit 1; fi
+            # T-F3 (c): the stapled bytes only ever go into a DRAFT; only a readable isDraft of exactly true passes.
+            isd=$(gh release view "v$EJ_VER" --json isDraft --jq '.isDraft | tostring') || isd="unreadable"
+            if [ "$isd" != "true" ]; then
+              echo "::error::release v$EJ_VER is not a readable draft (isDraft=$isd); refusing to upload the stapled DMGs and the feed"
+              exit 1
+            fi
+            gh release upload "v$EJ_VER" dist/EnterJobs-x64.dmg dist/EnterJobs-arm64.dmg dist/EnterJobs-x64.dmg.blockmap dist/EnterJobs-arm64.dmg.blockmap --clobber
+            # the feed goes LAST, so a client never sees a feed that names a dmg the draft does not hold yet
+            gh release upload "v$EJ_VER" dist/latest-mac.yml --clobber
+          else
+            echo "::notice::not a publishing run: the stapled DMGs stay in the workflow artifact only"
+          fi
+      - name: DMG not notarized (no Apple secrets) [macOS]
+        if: ${{ matrix.os == 'macos-15' && env.EJ_HAVE_APPLE != '1' }}
+        run: |
+          echo "::warning::DMG not notarized (no Apple secrets); the macOS trust gate is skipped too (non-publishing run)"
       # ── GATE: macOS ── (v0.1.51 MODULE_NOT_FOUND incident: lib/** not in build.files)
       # Required gate — no continue-on-error. Runs AFTER packaging, BEFORE artifact upload.
       # electron-builder produces dist/mac/ (x64) and/or dist/mac-arm64/ (arm64) depending on arch.
@@ -421,6 +736,22 @@ jobs:
             exit 1
           fi
           echo "::notice::ASAR gate PASS [macOS] — checked $checked arch(es)"
+      - name: Bundle immutability hash before the smoke runs [macOS]
+        if: matrix.os == 'macos-15'
+        working-directory: src/enterjobs-desktop
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bundle"
+          n=0
+          for app_dir in dist/mac dist/mac-arm64; do
+            app="$app_dir/EnterJobs.app"
+            [ -d "$app" ] || continue
+            # sorted sha256 of every regular file + every symlink target under the .app
+            ( cd "$app" && { find . -type f -print0 | xargs -0 shasum -a 256; find . -type l | while IFS= read -r l; do printf 'L  %s -> %s\n' "$l" "$(readlink "$l")"; done; } | LC_ALL=C sort ) > "$RUNNER_TEMP/bundle/$(basename "$app_dir").before"
+            n=$((n+1))
+          done
+          if [ "$n" -eq 0 ]; then echo "::error::no EnterJobs.app under dist/mac*"; exit 1; fi
+          echo "::notice::bundle manifests recorded for $n app(s)"
       - name: Boot smoke [macOS]
         if: matrix.os == 'macos-15'
         working-directory: src/enterjobs-desktop
@@ -452,6 +783,164 @@ jobs:
             echo "::error::Boot smoke FAILED [macOS]: EJ_BOOT_SMOKE_OK not in output (exit=$CODE)"
             exit 1
           fi
+      - name: Runtime smoke (auth status, import pymupdf) [macOS]
+        if: matrix.os == 'macos-15'
+        working-directory: src/enterjobs-desktop
+        run: |
+          set -euo pipefail
+          for app_dir in dist/mac dist/mac-arm64; do
+            RT="$app_dir/EnterJobs.app/Contents/Resources/runtime/enterjobs-runtime"
+            [ -d "$app_dir/EnterJobs.app" ] || continue
+            if [ ! -x "$RT" ]; then echo "::error::$RT missing or not executable"; exit 1; fi
+            perl -e 'alarm 180; exec @ARGV' "$RT" auth status
+            perl -e 'alarm 180; exec @ARGV' "$RT" py -c "import pymupdf; print('pymupdf', pymupdf.__doc__ is not None)"
+          done
+      - name: Bundle immutability compare after the smoke runs [macOS]
+        if: matrix.os == 'macos-15'
+        working-directory: src/enterjobs-desktop
+        run: |
+          set -euo pipefail
+          n=0
+          for app_dir in dist/mac dist/mac-arm64; do
+            app="$app_dir/EnterJobs.app"
+            [ -d "$app" ] || continue
+            ( cd "$app" && { find . -type f -print0 | xargs -0 shasum -a 256; find . -type l | while IFS= read -r l; do printf 'L  %s -> %s\n' "$l" "$(readlink "$l")"; done; } | LC_ALL=C sort ) > "$RUNNER_TEMP/bundle/$(basename "$app_dir").after"
+            if ! diff -u "$RUNNER_TEMP/bundle/$(basename "$app_dir").before" "$RUNNER_TEMP/bundle/$(basename "$app_dir").after"; then
+              echo "::error::the signed bundle $app changed while the smoke tests ran (a run must leave it byte-identical)"
+              exit 1
+            fi
+            n=$((n+1))
+          done
+          if [ "$n" -eq 0 ]; then echo "::error::no EnterJobs.app under dist/mac*"; exit 1; fi
+          echo "::notice::bundle immutability OK [macOS] ($n app(s) byte-identical)"
+      # INSTALL-TRUST 3.9 Gate C trust checks. Same step condition as the notarize step (EJ_HAVE_APPLE only).
+      - name: Trust gate [macOS]
+        if: ${{ env.EJ_HAVE_APPLE == '1' }}
+        working-directory: src/enterjobs-desktop
+        env:
+          APPLE_API_KEY_ID: "${{ secrets.APPLE_API_KEY_ID }}"
+          APPLE_API_ISSUER: "${{ secrets.APPLE_API_ISSUER }}"
+        run: |
+          set -uo pipefail
+          TEAM="6PJQZ57R6J"
+          DR_APP='identifier "pro.enterjobs.desktop" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "6PJQZ57R6J"'
+          DR_RUNTIME='identifier "enterjobs-runtime" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "6PJQZ57R6J"'
+          DR_CLAUDE='identifier claude and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "6PJQZ57R6J"'
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          GATE="$RUNNER_TEMP/trust-gate"
+          mkdir -p "$GATE"
+          rm -f "$GATE/mode-macos.txt"
+          fail=0
+          bad() { echo "::error::trust gate [macOS]: $*"; fail=1; }
+          # spctl --status first: enabled -> STRICT, disabled -> FALLBACK, anything else fails.
+          st=$(spctl --status 2>&1) || true
+          case "$st" in
+            *"assessments enabled"*) mode=strict ;;
+            *"assessments disabled"*) mode=fallback ;;
+            *) echo "::error::trust gate [macOS]: unexpected spctl --status output: $st"; exit 1 ;;
+          esac
+          if [ "$mode" = "fallback" ]; then
+            echo "TRUST_GATE_MODE=fallback"
+            echo "::warning::Gatekeeper assessments are disabled on this runner; checking strict codesign + stapled tickets + notarytool Accepted instead. override=security disabled alone is never a pass."
+          else
+            echo "TRUST_GATE_MODE=strict"
+          fi
+          apps=()
+          for d in dist/mac dist/mac-arm64; do
+            if [ -d "$d/EnterJobs.app" ]; then apps+=("$d/EnterJobs.app"); fi
+          done
+          if [ "${#apps[@]}" -eq 0 ]; then echo "::error::trust gate [macOS]: no EnterJobs.app under dist/mac*"; exit 1; fi
+          dmgs="dist/EnterJobs-x64.dmg dist/EnterJobs-arm64.dmg"
+          flat() { tr -d '\n'; }
+          info() { codesign -dv --verbose=4 "$1" 2>&1; }
+          need_team() {
+            local o
+            o=$(info "$1")
+            if ! grep -qx "TeamIdentifier=$TEAM" <<<"$o"; then bad "$1: TeamIdentifier is not $TEAM"; fi
+          }
+          need_dr() {
+            local dr
+            dr=$(codesign -d -r- "$1" 2>&1 | sed -n 's/^designated => //p')
+            if [ "$dr" != "$2" ]; then bad "$1: designated requirement differs from the pinned string: [$dr]"; fi
+          }
+          need_stapled() {
+            local o
+            if o=$(xcrun stapler validate "$1" 2>&1) && grep -qF 'The validate action worked!' <<<"$o"; then :; else bad "$1: stapler validate failed: $o"; fi
+          }
+          for app in "${apps[@]}"; do
+            exe="$app/Contents/MacOS/EnterJobs"
+            rt="$app/Contents/Resources/runtime/enterjobs-runtime"
+            cl="$app/Contents/Resources/runtime/_internal/claude_agent_sdk/_bundled/claude"
+            for p in "$exe" "$rt" "$cl"; do
+              if [ ! -e "$p" ]; then bad "$p is missing"; fi
+            done
+            need_team "$app"; need_team "$rt"; need_team "$cl"
+            need_dr "$exe" "$DR_APP"; need_dr "$rt" "$DR_RUNTIME"; need_dr "$cl" "$DR_CLAUDE"
+            need_stapled "$app"
+            if [ "$mode" = "strict" ]; then
+              o=$(spctl -a -vv -t exec "$app" 2>&1) || true
+              if grep -q ': accepted$' <<<"$o" && grep -qF 'source=Notarized Developer ID' <<<"$o"; then :; else bad "$app: spctl exec assessment is not accepted + 'source=Notarized Developer ID': $o"; fi
+            else
+              if ! codesign --verify --deep --strict --verbose=2 "$app"; then bad "$app: strict codesign verify failed"; fi
+              if ! grep -qF 'Notarization Ticket=stapled' <<<"$(info "$app")"; then bad "$app: no 'Notarization Ticket=stapled' in codesign -dv"; fi
+            fi
+          done
+          for dmg in $dmgs; do
+            if [ ! -f "$dmg" ]; then bad "$dmg not found"; continue; fi
+            need_team "$dmg"
+            need_stapled "$dmg"
+            if [ "$mode" = "strict" ]; then
+              o=$(spctl -a -vv -t open --context context:primary-signature "$dmg" 2>&1) || true
+              if grep -q ': accepted$' <<<"$o"; then :; else bad "$dmg: spctl open (primary-signature) assessment is not accepted: $o"; fi
+            else
+              if ! codesign --verify --strict --verbose=2 "$dmg"; then bad "$dmg: strict codesign verify failed"; fi
+              if ! grep -qF 'Notarization Ticket=stapled' <<<"$(info "$dmg")"; then bad "$dmg: no 'Notarization Ticket=stapled' in codesign -dv"; fi
+              sid=$(cat "$RUNNER_TEMP/notary/$(basename "$dmg").id" 2>/dev/null || true)
+              if [ -z "$sid" ]; then
+                bad "$dmg: no recorded notarytool submission id"
+              else
+                ni=$(xcrun notarytool info "$sid" --key "$KEY" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER" --output-format json 2>&1 | flat)
+                ns=$(printf '%s' "$ni" | sed -n 's/.*"status" *: *"\([^"]*\)".*/\1/p')
+                if [ "$ns" != "Accepted" ]; then bad "$dmg: notarytool info $sid status is '${ns:-none}', not Accepted"; fi
+              fi
+            fi
+          done
+          # latest-mac.yml: the dmg sha512/size must equal the stapled files
+          feed="dist/latest-mac.yml"
+          feed_val() {
+            awk -v u="$1" -v k="$2" '
+              /^  - url: / { x = $0; sub(/^  - url: */, "", x); gsub(/[[:space:]]/, "", x); on = (x == u) }
+              /^[^ ]/ { on = 0 }
+              on && index($0, "    " k ": ") == 1 { v = $0; sub("^    " k ": *", "", v); print v; exit }
+            ' "$feed"
+          }
+          if [ ! -f "$feed" ]; then
+            bad "$feed not found"
+          else
+            for dmg in $dmgs; do
+              [ -f "$dmg" ] || continue
+              n=$(basename "$dmg")
+              want_sha=$(shasum -a 512 "$dmg" | awk '{print $1}' | xxd -r -p | base64 | tr -d '\n')
+              want_size=$(wc -c < "$dmg" | tr -d ' ')
+              if [ "$(feed_val "$n" sha512)" != "$want_sha" ]; then bad "$feed: sha512 of $n does not equal the stapled file"; fi
+              if [ "$(feed_val "$n" size)" != "$want_size" ]; then bad "$feed: size of $n does not equal the stapled file"; fi
+            done
+          fi
+          if [ "$fail" != "0" ]; then
+            echo "::error::Trust gate [macOS] FAILED (mode=$mode); the release stays blocked"
+            exit 1
+          fi
+          # N2: the verdict mode for verify-release (uploaded as artifact trust-gate-mode-macos)
+          printf '%s\n' "$mode" > "$GATE/mode-macos.txt"
+          echo "::notice::Trust gate [macOS] PASS (mode=$mode)"
+      - name: Upload the trust-gate mode record [macOS]
+        if: ${{ always() && env.EJ_HAVE_APPLE == '1' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: trust-gate-mode-macos
+          path: |
+            ${{ runner.temp }}/trust-gate/mode-macos.txt
+            ${{ runner.temp }}/trust-gate/dmg-sha256-macos.txt
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -470,15 +959,95 @@ jobs:
   # the run loudly instead of silently advertising a version with a missing installer/feed.
   verify-release:
     name: verify-release (atomic publish gate)
-    needs: build
+    needs: [prepare-release, build]
     if: ${{ always() && (github.event_name == 'push' || inputs.publish) && (inputs.src_ref || 'main') == 'main' }}
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse promotion unless every leg and the draft succeeded
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          PREPARE_RESULT: ${{ needs.prepare-release.result }}
+        run: |
+          if [ "$BUILD_RESULT" != "success" ] || [ "$PREPARE_RESULT" != "success" ]; then
+            echo "::error::build=$BUILD_RESULT prepare-release=$PREPARE_RESULT; the draft is NOT promoted"
+            exit 1
+          fi
+      - name: Draft release must be complete
+        env:
+          GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ needs.prepare-release.outputs.ver }}
+        run: |
+          if [ -z "$VER" ]; then echo "::error::no release version from prepare-release"; exit 1; fi
+          info=$(gh release view "v$VER" --json isDraft,assets --jq '(.isDraft|tostring) + " " + ([.assets[].name] | join(" "))') || { echo "::error::cannot read the draft release v$VER"; exit 1; }
+          is_draft="${info%% *}"
+          names=" ${info#* } "
+          if [ "$is_draft" != "true" ]; then echo "::error::release v$VER is not a draft"; exit 1; fi
+          missing=""
+          for n in EnterJobs-Setup.exe EnterJobs-arm64.dmg EnterJobs-x64.dmg EnterJobs-x86_64.AppImage latest.yml latest-mac.yml latest-linux.yml EnterJobs-Setup.exe.blockmap EnterJobs-arm64.dmg.blockmap EnterJobs-x64.dmg.blockmap; do
+            case "$names" in *" $n "*) ;; *) missing="$missing $n" ;; esac
+          done
+          if [ -n "$missing" ]; then echo "::error::draft v$VER is incomplete; missing:$missing"; exit 1; fi
+          echo "::notice::draft v$VER holds all 4 installers, 3 feeds and the dmg/exe blockmaps"
+      - name: Fetch the macOS trust-gate mode
+        uses: actions/download-artifact@v4
+        with:
+          name: trust-gate-mode-macos
+          path: trust-gate-mode
+      - name: The macOS trust-gate mode must be strict
+        env:
+          VER: ${{ needs.prepare-release.outputs.ver }}
+        run: |
+          f="trust-gate-mode/mode-macos.txt"
+          if [ ! -s "$f" ]; then echo "::error::trust-gate-mode-macos is missing; v$VER is NOT promoted"; exit 1; fi
+          mode=$(tr -d '[:space:]' < "$f")
+          case "$mode" in
+            strict) echo "::notice::macOS trust-gate mode is strict" ;;
+            fallback)
+              echo "::warning::TRUST_GATE_MODE=fallback: v$VER stays a DRAFT"
+              echo "Manual recovery: gh release download \"v$VER\" -p 'EnterJobs-*.dmg' -D <scratch>; on each dmg run spctl -a -t open --context context:primary-signature and xcrun stapler validate (both read-only); then gh release edit \"v$VER\" --draft=false --latest"
+              exit 1 ;;
+            *) echo "::error::unrecognized trust-gate mode '$mode'; v$VER is NOT promoted"; exit 1 ;;
+          esac
+      # T-F3 (b): the promote is bound to verified bytes. Every DMG in the draft must equal the sha256 the macOS leg
+      # recorded after notarize + staple; a missing, malformed or different record or DMG is a failure (no record, no promote).
+      - name: The draft's DMGs must equal the stapled bytes the macOS leg recorded
+        env:
+          GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ needs.prepare-release.outputs.ver }}
+        run: |
+          set -euo pipefail
+          if [ -z "$VER" ]; then echo "::error::no release version from prepare-release"; exit 1; fi
+          rec="trust-gate-mode/dmg-sha256-macos.txt"
+          if [ ! -s "$rec" ]; then echo "::error::the macOS DMG digest record is missing; v$VER is NOT promoted"; exit 1; fi
+          dl="$RUNNER_TEMP/draft-dmgs"
+          rm -rf "$dl"
+          mkdir -p "$dl"
+          if ! gh release download "v$VER" --pattern EnterJobs-x64.dmg --pattern EnterJobs-arm64.dmg --dir "$dl"; then
+            echo "::error::cannot download the DMGs of the draft v$VER; it is NOT promoted"
+            exit 1
+          fi
+          for n in EnterJobs-x64.dmg EnterJobs-arm64.dmg; do
+            want=$(awk -v n="$n" '$2 == n { print $1 }' "$rec")
+            if ! [[ "$want" =~ ^[0-9a-f]{64}$ ]]; then echo "::error::no single valid sha256 record for $n; v$VER is NOT promoted"; exit 1; fi
+            if [ ! -s "$dl/$n" ]; then echo "::error::$n is not in the draft; v$VER is NOT promoted"; exit 1; fi
+            got=$(shasum -a 256 "$dl/$n" | awk '{print $1}')
+            if [ "$got" != "$want" ]; then echo "::error::$n in the draft is not the stapled file the macOS leg recorded (draft $got, recorded $want); v$VER is NOT promoted"; exit 1; fi
+            echo "::notice::$n in the draft equals the recorded stapled bytes (sha256 $got)"
+          done
+      - name: Promote the draft to the latest release
+        if: ${{ needs.build.result == 'success' && needs.prepare-release.result == 'success' }}
+        env:
+          GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          GH_REPO: ${{ github.repository }}
+          VER: ${{ needs.prepare-release.outputs.ver }}
+        run: gh release edit "v$VER" --draft=false --latest
       - name: All 3 OS installers + update feeds must be present & version-consistent
         run: |
           set -uo pipefail
           BASE="https://github.com/${{ github.repository }}/releases/latest/download"
-          INSTALLERS="EnterJobs-Setup.exe EnterJobs-arm64.dmg EnterJobs-x86_64.AppImage"
+          INSTALLERS="EnterJobs-Setup.exe EnterJobs-arm64.dmg EnterJobs-x64.dmg EnterJobs-x86_64.AppImage"
           FEEDS="latest.yml latest-mac.yml latest-linux.yml"
           for tries in 1 2 3 4 5 6; do
             ok=1; vers=""
@@ -493,10 +1062,10 @@ jobs:
             done
             uniq=$(printf '%s\n' $vers | tr ' ' '\n' | sed '/^$/d' | sort -u | wc -l | tr -d ' ')
             if [ "$ok" = "1" ] && [ "$uniq" = "1" ]; then
-              echo "::notice::atomic release OK — all 3 installers + 3 feeds present at $(printf '%s' $vers | awk '{print $1}')"
+              echo "::notice::atomic release OK — all 4 installers + 3 feeds present at $(printf '%s' $vers | awk '{print $1}')"
               exit 0
             fi
             echo "attempt $tries/6: incomplete (ok=$ok distinct_versions=$uniq) — waiting for propagation"; sleep 20
           done
-          echo "::error::PARTIAL/INCONSISTENT RELEASE — not all 3 installers + feeds resolved at one version. Do NOT announce 'latest' until fixed."
+          echo "::error::PARTIAL/INCONSISTENT RELEASE — not all 4 installers + feeds resolved at one version. Do NOT announce 'latest' until fixed."
           exit 1
