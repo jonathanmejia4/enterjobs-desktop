@@ -826,6 +826,10 @@ jobs:
           DR_APP='identifier "pro.enterjobs.desktop" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "6PJQZ57R6J"'
           DR_RUNTIME='identifier "enterjobs-runtime" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "6PJQZ57R6J"'
           DR_CLAUDE='identifier claude and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "6PJQZ57R6J"'
+          # T-F5: the bundled Claude CLI is accepted under EXACTLY ONE OF TWO whole strings. The first is the form read from 0.1.77 (identifier
+          # claude, unquoted). The second is the same string with the quoted identifier "com.anthropic.claude-code" that the current stable CLI
+          # carries (electron-builder re-signs it and keeps the identifier). Same signer, same anchor, same team. No prefix, regex or wildcard.
+          DR_CLAUDE_CODE='identifier "com.anthropic.claude-code" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "6PJQZ57R6J"'
           KEY="$RUNNER_TEMP/AuthKey.p8"
           GATE="$RUNNER_TEMP/trust-gate"
           mkdir -p "$GATE"
@@ -863,6 +867,17 @@ jobs:
             dr=$(codesign -d -r- "$1" 2>&1 | sed -n 's/^designated => //p')
             if [ "$dr" != "$2" ]; then bad "$1: designated requirement differs from the pinned string: [$dr]"; fi
           }
+          need_dr_claude() {
+            local dr
+            dr=$(codesign -d -r- "$1" 2>&1 | sed -n 's/^designated => //p')
+            if [ "$dr" = "$DR_CLAUDE" ]; then
+              echo "::notice::trust gate [macOS]: $1: designated requirement is the 0.1.77 form (identifier claude, unquoted)"
+            elif [ "$dr" = "$DR_CLAUDE_CODE" ]; then
+              echo "::notice::trust gate [macOS]: $1: designated requirement is the current form (identifier \"com.anthropic.claude-code\")"
+            else
+              bad "$1: designated requirement differs from both pinned strings: [$dr]"
+            fi
+          }
           need_stapled() {
             local o
             if o=$(xcrun stapler validate "$1" 2>&1) && grep -qF 'The validate action worked!' <<<"$o"; then :; else bad "$1: stapler validate failed: $o"; fi
@@ -875,7 +890,7 @@ jobs:
               if [ ! -e "$p" ]; then bad "$p is missing"; fi
             done
             need_team "$app"; need_team "$rt"; need_team "$cl"
-            need_dr "$exe" "$DR_APP"; need_dr "$rt" "$DR_RUNTIME"; need_dr "$cl" "$DR_CLAUDE"
+            need_dr "$exe" "$DR_APP"; need_dr "$rt" "$DR_RUNTIME"; need_dr_claude "$cl"
             need_stapled "$app"
             if [ "$mode" = "strict" ]; then
               o=$(spctl -a -vv -t exec "$app" 2>&1) || true
